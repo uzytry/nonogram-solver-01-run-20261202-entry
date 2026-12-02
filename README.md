@@ -22,22 +22,29 @@ program (`main.ts`, Node 22, built-in modules only, no network) answers all
   — arc consistency on every line — so contradictions surface after few
   decisions. DP deductions enter conflict analysis through explanation
   clauses (a small set of assigned cells that already forces the deduction,
-  found by a placement hitting-set search and cached).
+  found by a placement hitting-set search and kept in a subset cache: an
+  explanation stays valid while its literals still hold, so most
+  deductions reuse a stored explanation instead of re-deriving one).
 - **CDCL search.** Watched literals with binary implication lists, 1-UIP
-  learning with clause minimization, VSIDS branching over the structural
-  variables (guided towards the tightest lines), Glucose-style restarts,
-  target phasing, LBD-based clause deletion with pool compaction, plus
-  failed-literal probing over block starts and ranges and clause
-  vivification at level 0. Memory is hard-bounded (capped clause database
-  and explanation cache), and the program never exits non-zero: every
-  instance always gets a format-valid `solution.txt`, written first as a
-  fallback and replaced only by a grid verified against every clue.
+  learning with clause minimization, VSIDS branching over structural
+  variables and cells alike (guided towards the tightest lines),
+  Glucose-style restarts, target phasing, LBD-based clause deletion with
+  pool compaction, plus failed-literal probing at level 0 — cells in the
+  tightest lines first (both values), then block placements and range
+  tightenings — and clause vivification. Memory is hard-bounded (capped
+  clause database and explanation store), and the program never exits
+  non-zero: every instance always gets a format-valid `solution.txt`,
+  written first as a fallback and replaced only by a grid verified against
+  every clue.
 - **Deterministic work budget.** Instances run smallest first under a
   counted work budget (propagations, DP steps and conflicts — never the
   clock, no randomness), so two executions write identical bytes. Small
-  instances run to completion first; the remaining budget is concentrated
-  on the large ones, one solver at a time to bound peak memory.
+  instances run to completion first; each large instance then gets one
+  concentrated run with a proportional share of everything that remains
+  (unused work rolls forward, probing and learnt clauses are never
+  discarded), one solver at a time to bound peak memory.
 
-On the practice set this solves 6 of 10 instances (score 600,000), against
-the house baseline line-guess 1.0.0's 2 of 10 (200,000). The four 60–70
-instances remain unsolved within the time budget.
+The previous version solved 6 of 10 practice instances (score 600,000),
+against the house baseline line-guess 1.0.0's 2 of 10 (200,000), with the
+four 60–70 instances unsolved; this version's cell probing, subset-cached
+explanations and concentrated budget target exactly that tier.
