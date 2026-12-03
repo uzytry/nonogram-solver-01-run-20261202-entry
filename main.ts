@@ -17,15 +17,19 @@
 // clause deletion with pool compaction.
 //
 // Two measured ingredients matter most on the hard tiers. First,
-// failed-literal probing at level 0 tests cells in tight lines with
-// propagation only (no conflict analysis): a refuted value becomes a
-// permanent level-0 fact, and re-probing after thousands of learnt
-// clauses harvests newly refutable cells. Second, every restart
-// diversifies phases with a deterministic LCG flip of about an
-// eighth of the vars: without it the search dives back into the
-// same basin after each restart and stalls near half the grid,
-// while with it learnt clauses stay shorter and lower-LBD and the
-// search breaks through.
+// intersection probing at level 0 tests cells in tight lines with
+// propagation only (no conflict analysis): both polarities are
+// assumed in turn, a refuted value becomes a permanent level-0
+// fact, and so does every lit the two polarities imply in common;
+// re-probing after thousands of learnt clauses harvests newly
+// refutable cells and newly common implications, and the
+// implication counts feed an impact score that branching reads.
+// Second, every restart diversifies phases with a deterministic
+// LCG flip whose rate escalates while the deepest trail stalls:
+// without it the search dives back into the same basin after each
+// restart and stalls near half the grid, while with it learnt
+// clauses stay shorter and lower-LBD and the search breaks
+// through.
 //
 // Everything runs under a deterministic work budget (counted
 // propagations, DP steps and conflicts — never the clock, no
@@ -92,11 +96,28 @@ class Line {
       const isU = (this.uMask[s >> 5] >> (s & 31)) & 1;
       if (!isU && s !== off) setBit(this.fSrc, s);
     }
+    // Per-state transitions for the explanation placement walk,
+    // which steps the automaton once per position per placement:
+    // transF[s] is the state after a filled cell (-1 when
+    // impossible), transE[s] the state after an empty one.
+    this.transF = new Int16Array(total).fill(-1);
+    this.transE = new Int16Array(total).fill(-1);
+    for (let s = 0; s < total; s++) {
+      const isU = (this.uMask[s >> 5] >> (s & 31)) & 1;
+      const isS = (this.sMask[s >> 5] >> (s & 31)) & 1;
+      this.transE[s] = isS ? s : s + 1;
+      if (!isU && s !== off) this.transF[s] = s + 1;
+    }
     this.F = new Uint32Array((this.n + 1) * W);
     this.B = new Uint32Array((this.n + 1) * W);
     this.F[0] = 1;
     for (let w = 0; w < W; w++) this.B[this.n * W + w] = this.accept[w];
-    this.prev = new Int8Array(this.n).fill(-1);
+    // Cell values and the changed-position window since the last
+    // solve, maintained by enqueue/cancelUntil so solveLine needs
+    // no O(n) refill or diff scan per call.
+    this.vals = new Int8Array(this.n);
+    this.chLo = 0;
+    this.chHi = this.n - 1;
     this.cachedNf = -2;
   }
 }
@@ -196,6 +217,7 @@ class Solver {
     this.ePos = new Int32Array(maxN);
     this.eVals = new Int8Array(maxN);
     this.eStamp = new Int32Array(maxN);
+    this.eAssign = new Int8Array(maxN);
     this.eGen = 0;
     this.explStore = new Map();
     this.explCount = 0;
@@ -209,6 +231,22 @@ class Solver {
     });
     this.probedInit = false;
     this.lastProbeConf = 0;
+    // Intersection-probing state: impact[v] is the product of the
+    // implication counts of v's two polarities at its last probe
+    // (branching reads it), probeStamp marks one polarity's
+    // implied lits by generation for the intersection.
+    this.impact = new Float64Array(V + 1);
+    this.probeStamp = new Int32Array(2 * (V + 1));
+    this.probeGen = 0;
+    // Restarts since the deepest trail last improved; the phase
+    // flip rate escalates while the search is stalled.
+    this.restartsSinceBest = 0;
+    this.bestTrailAtRestart = 0;
+    // Intersection probing fixes common implications at level 0.
+    // (Under a tight restart policy this bent healthy searches
+    // into worse basins; under the loose long-dive policy below
+    // it deepens them instead — the two settings pair.)
+    this.fixCommons = true;
 
     this.seedPhases();
     for (let v = 1; v <= V; v++) this.heapInsert(v);
@@ -303,6 +341,27 @@ class Solver {
     }
   }
 
+  // Take the dirty line with fewest unknowns next: the most
+  // constrained line yields its forced cells (or the conflict)
+  // soonest, so propagation rounds waste fewer line solves.
+  pickDirty() {
+    const d = this.dirty;
+    let bi = 0;
+    let bu = this.lineUnknowns[d[0]];
+    for (let i = 1; i < d.length; i++) {
+      const u = this.lineUnknowns[d[i]];
+      if (u < bu) {
+        bu = u;
+        bi = i;
+      }
+    }
+    const lid = d[bi];
+    d[bi] = d[d.length - 1];
+    d.pop();
+    this.inDirty[lid] = 0;
+    return lid;
+  }
+
   enqueue(lit, kind, ref, pos) {
     const v = lit >> 1;
     const val = (lit & 1) === 0 ? 1 : -1;
@@ -321,6 +380,15 @@ class Solver {
     const x = cell % this.W;
     this.lineUnknowns[y]--;
     this.lineUnknowns[this.H + x]--;
+    const lv = val === 1 ? FILLED : EMPTY;
+    const rowLine = this.lines[y];
+    rowLine.vals[x] = lv;
+    if (x < rowLine.chLo) rowLine.chLo = x;
+    if (x > rowLine.chHi) rowLine.chHi = x;
+    const colLine = this.lines[this.H + x];
+    colLine.vals[y] = lv;
+    if (y < colLine.chLo) colLine.chLo = y;
+    if (y > colLine.chHi) colLine.chHi = y;
     this.markDirty(y);
     this.markDirty(this.H + x);
     return true;
@@ -374,6 +442,7 @@ class Solver {
       this.work++;
       const imp = binImp[p];
       for (let i = 0; i < imp.length; i += 2) {
+        if ((i & 7) === 0) this.work++;
         const q = imp[i];
         const av = assign[q >> 1];
         if (av === 0) {
@@ -384,6 +453,7 @@ class Solver {
       let i = 0;
       let j = 0;
       while (i < ws.length) {
+        if ((i & 7) === 0) this.work++;
         const cid = ws[i];
         const blocker = ws[i + 1];
         if (cDel[cid]) {
@@ -462,102 +532,190 @@ class Solver {
   // Solve one line against current cell assignments. Returns -1 on
   // contradiction, else forced count in forcedBuf as (cell, value).
   // F/B tables update incrementally from the first/last changed
-  // position; an unchanged line returns its cached verdict.
+  // position of the window enqueue/cancelUntil maintain; an
+  // unchanged line returns its cached verdict.
   solveLine(lid) {
     const line = this.lines[lid];
     const { n, words, sMask, uMask, fSrc } = line;
-    const vals = this.vals;
-    const cells = line.cells;
-    const assign = this.assign;
-    for (let p = 0; p < n; p++) {
-      const a = assign[cells[p] + 1];
-      vals[p] = a === 1 ? FILLED : a === -1 ? EMPTY : UNKNOWN;
-    }
-    let lo = n;
-    let hi = -1;
-    const prev = line.prev;
-    for (let p = 0; p < n; p++) {
-      if (prev[p] !== vals[p]) {
-        if (p < lo) lo = p;
-        hi = p;
-      }
-    }
+    const vals = line.vals;
+    const lo = line.chLo;
+    const hi = line.chHi;
     if (hi < 0) {
       // Assignments unchanged since the last solve: forced cells are
       // already enqueued, so only a cached contradiction matters.
       this.work += 1;
       return line.cachedNf < 0 ? -1 : 0;
     }
+    line.chLo = n;
+    line.chHi = -1;
     const F = line.F;
     const B = line.B;
     if (lo === 0) {
       F[0] = 1;
       for (let w = 1; w < words; w++) F[w] = 0;
     }
-    for (let p = lo; p < n; p++) {
-      const v = vals[p];
-      const base = p * words;
-      const nb = (p + 1) * words;
-      for (let w = 0; w < words; w++) F[nb + w] = 0;
-      if (v !== FILLED) {
-        let carry = 0;
+    // Recompute F upward from the first changed position, stopping
+    // once a row past the window reproduces its stored value:
+    // every later row then recomputes identically, so the table
+    // stays exact while most solves touch only a few rows. The
+    // two-word case (the common one on the large tiers) is
+    // unrolled to scalars.
+    let rowsDone = 0;
+    let fLast = lo;
+    if (words === 2) {
+      const s0 = sMask[0], s1 = sMask[1], u0 = uMask[0], u1 = uMask[1];
+      const fs0 = fSrc[0], fs1 = fSrc[1];
+      for (let p = lo; p < n; p++) {
+        const v = vals[p];
+        const base = p * 2;
+        const nb = base + 2;
+        const c0 = F[base], c1 = F[base + 1];
+        let nv0 = 0, nv1 = 0;
+        if (v !== FILLED) {
+          const uu0 = c0 & u0, uu1 = c1 & u1;
+          nv0 |= (c0 & s0) | (uu0 << 1);
+          nv1 |= (c1 & s1) | ((uu1 << 1) | (uu0 >>> 31));
+        }
+        if (v !== EMPTY) {
+          const cf0 = c0 & fs0, cf1 = c1 & fs1;
+          nv0 |= cf0 << 1;
+          nv1 |= (cf1 << 1) | (cf0 >>> 31);
+        }
+        const changed = nv0 !== F[nb] || nv1 !== F[nb + 1];
+        F[nb] = nv0;
+        F[nb + 1] = nv1;
+        rowsDone++;
+        fLast = p + 1;
+        if (p >= hi && !changed) break;
+      }
+    } else {
+      for (let p = lo; p < n; p++) {
+        const v = vals[p];
+        const base = p * words;
+        const nb = (p + 1) * words;
+        let changed = false;
         for (let w = 0; w < words; w++) {
           const cur = F[base + w];
-          const u = cur & uMask[w];
-          F[nb + w] |= (cur & sMask[w]) | ((u << 1) | carry);
-          carry = u >>> 31;
+          let nv = 0;
+          if (v !== FILLED) {
+            const u = cur & uMask[w];
+            nv |=
+              (cur & sMask[w]) |
+              ((u << 1) |
+                (w > 0 ? (F[base + w - 1] & uMask[w - 1]) >>> 31 : 0));
+          }
+          if (v !== EMPTY) {
+            const cf = cur & fSrc[w];
+            nv |=
+              (cf << 1) |
+              (w > 0 ? (F[base + w - 1] & fSrc[w - 1]) >>> 31 : 0);
+          }
+          if (nv !== F[nb + w]) changed = true;
+          F[nb + w] = nv;
         }
-      }
-      if (v !== EMPTY) {
-        let carry = 0;
-        for (let w = 0; w < words; w++) {
-          const cur = F[base + w] & fSrc[w];
-          F[nb + w] |= (cur << 1) | carry;
-          carry = cur >>> 31;
-        }
-      }
-    }
-    for (let p = hi; p >= 0; p--) {
-      const v = vals[p];
-      const base = p * words;
-      const nb = (p + 1) * words;
-      for (let w = 0; w < words; w++) B[base + w] = 0;
-      if (v !== FILLED) {
-        let carry = 0;
-        for (let w = words - 1; w >= 0; w--) {
-          const x = B[nb + w];
-          const shifted = (x >>> 1) | carry;
-          carry = (x & 1) << 31;
-          B[base + w] |= (x & sMask[w]) | (shifted & uMask[w]);
-        }
-      }
-      if (v !== EMPTY) {
-        let carry = 0;
-        for (let w = words - 1; w >= 0; w--) {
-          const x = B[nb + w];
-          const shifted = (x >>> 1) | carry;
-          carry = (x & 1) << 31;
-          B[base + w] |= shifted & fSrc[w];
-        }
+        rowsDone++;
+        fLast = p + 1;
+        if (p >= hi && !changed) break;
       }
     }
-    this.work += (n - lo + hi + 1) * words + 4;
-    prev.set(vals.subarray(0, n));
+    let bLast = hi + 1;
+    if (words === 2) {
+      const s0 = sMask[0], s1 = sMask[1], u0 = uMask[0], u1 = uMask[1];
+      const fs0 = fSrc[0], fs1 = fSrc[1];
+      for (let p = hi; p >= 0; p--) {
+        const v = vals[p];
+        const base = p * 2;
+        const nb = base + 2;
+        const x0 = B[nb], x1 = B[nb + 1];
+        const sh0 = (x0 >>> 1) | ((x1 & 1) << 31);
+        const sh1 = x1 >>> 1;
+        let nv0 = 0, nv1 = 0;
+        if (v !== FILLED) {
+          nv0 |= (x0 & s0) | (sh0 & u0);
+          nv1 |= (x1 & s1) | (sh1 & u1);
+        }
+        if (v !== EMPTY) {
+          nv0 |= sh0 & fs0;
+          nv1 |= sh1 & fs1;
+        }
+        const changed = nv0 !== B[base] || nv1 !== B[base + 1];
+        B[base] = nv0;
+        B[base + 1] = nv1;
+        rowsDone++;
+        bLast = p;
+        if (p <= lo && !changed) break;
+      }
+    } else {
+      for (let p = hi; p >= 0; p--) {
+        const v = vals[p];
+        const base = p * words;
+        const nb = (p + 1) * words;
+        let changed = false;
+        for (let w = words - 1; w >= 0; w--) {
+          const x = B[nb + w];
+          const shifted =
+            (x >>> 1) | (w + 1 < words ? (B[nb + w + 1] & 1) << 31 : 0);
+          let nv = 0;
+          if (v !== FILLED) nv |= (x & sMask[w]) | (shifted & uMask[w]);
+          if (v !== EMPTY) nv |= shifted & fSrc[w];
+          if (nv !== B[base + w]) changed = true;
+          B[base + w] = nv;
+        }
+        rowsDone++;
+        bLast = p;
+        if (p <= lo && !changed) break;
+      }
+    }
+    this.work += rowsDone * words + 4;
     if ((B[0] & 1) === 0) {
       line.cachedNf = -1;
       return -1;
     }
-    line.cachedNf = this.readForced(line);
+    // Forced values can only change where an F or B row changed:
+    // scan just that span (a persistent contradiction elsewhere
+    // would already have zeroed B[0]).
+    const scanLo = Math.max(0, Math.min(lo, bLast - 1));
+    const scanHi = Math.min(n - 1, Math.max(hi, fLast));
+    this.work += (scanHi - scanLo + 1) * words;
+    line.cachedNf = this.readForced(line, scanLo, scanHi);
     return line.cachedNf;
   }
 
-  readForced(line) {
-    const { n, words, sMask, uMask, fSrc } = line;
+  readForced(line, scanLo, scanHi) {
+    const { words, sMask, uMask, fSrc } = line;
     const F = line.F;
     const B = line.B;
     const buf = this.forcedBuf;
     let nf = 0;
-    for (let p = 0; p < n; p++) {
+    if (words === 2) {
+      const s0 = sMask[0], s1 = sMask[1], u0 = uMask[0], u1 = uMask[1];
+      const fs0 = fSrc[0], fs1 = fSrc[1];
+      for (let p = scanLo; p <= scanHi; p++) {
+        const cell = line.cells[p];
+        if (this.assign[cell + 1] !== 0) continue;
+        const base = p * 2;
+        const nb = base + 2;
+        const f0 = F[base], f1 = F[base + 1];
+        const b0 = B[nb], b1 = B[nb + 1];
+        const cf0 = f0 & fs0, cf1 = f1 & fs1;
+        const canF =
+          (((cf0 << 1) & b0) | (((cf1 << 1) | (cf0 >>> 31)) & b1)) !== 0;
+        const uu0 = f0 & u0, uu1 = f1 & u1;
+        const canE =
+          ((((f0 & s0) | (uu0 << 1)) & b0) |
+            (((f1 & s1) | ((uu1 << 1) | (uu0 >>> 31))) & b1)) !== 0;
+        if (!canF && !canE) return -1;
+        if (canF && !canE) {
+          buf[nf++] = cell;
+          buf[nf++] = FILLED;
+        } else if (canE && !canF) {
+          buf[nf++] = cell;
+          buf[nf++] = EMPTY;
+        }
+      }
+      return nf / 2;
+    }
+    for (let p = scanLo; p <= scanHi; p++) {
       const cell = line.cells[p];
       if (this.assign[cell + 1] !== 0) continue;
       const base = p * words;
@@ -599,34 +757,64 @@ class Solver {
     return nf / 2;
   }
 
-  bwdUpdate(line, fromP) {
+  // Recompute backward reachability rows fromP..0 against the
+  // explanation scratch values. Returns the rows computed, so the
+  // work charge tracks the real DP cost instead of a flat n. With
+  // earlyStop, the sweep breaks once a row reproduces its stored
+  // value: every earlier row then recomputes identically. That
+  // makes explanation minimization trials (one value toggled)
+  // cost a few rows instead of the whole line.
+  bwdUpdate(line, fromP, earlyStop) {
     const { words, sMask, uMask, fSrc } = line;
     const vals = this.vals;
     const B = this.bwdS;
+    let rows = 0;
+    if (words === 2) {
+      const s0 = sMask[0], s1 = sMask[1], u0 = uMask[0], u1 = uMask[1];
+      const fs0 = fSrc[0], fs1 = fSrc[1];
+      for (let p = fromP; p >= 0; p--) {
+        const v = vals[p];
+        const base = p * 2;
+        const nb = base + 2;
+        const x0 = B[nb], x1 = B[nb + 1];
+        const sh0 = (x0 >>> 1) | ((x1 & 1) << 31);
+        const sh1 = x1 >>> 1;
+        let nv0 = 0, nv1 = 0;
+        if (v !== FILLED) {
+          nv0 |= (x0 & s0) | (sh0 & u0);
+          nv1 |= (x1 & s1) | (sh1 & u1);
+        }
+        if (v !== EMPTY) {
+          nv0 |= sh0 & fs0;
+          nv1 |= sh1 & fs1;
+        }
+        const changed = nv0 !== B[base] || nv1 !== B[base + 1];
+        B[base] = nv0;
+        B[base + 1] = nv1;
+        rows++;
+        if (earlyStop && !changed) break;
+      }
+      return rows;
+    }
     for (let p = fromP; p >= 0; p--) {
       const v = vals[p];
       const base = p * words;
       const nb = (p + 1) * words;
-      for (let w = 0; w < words; w++) B[base + w] = 0;
-      if (v !== FILLED) {
-        let carry = 0;
-        for (let w = words - 1; w >= 0; w--) {
-          const x = B[nb + w];
-          const shifted = (x >>> 1) | carry;
-          carry = (x & 1) << 31;
-          B[base + w] |= (x & sMask[w]) | (shifted & uMask[w]);
-        }
+      let changed = false;
+      for (let w = words - 1; w >= 0; w--) {
+        const x = B[nb + w];
+        const shifted =
+          (x >>> 1) | (w + 1 < words ? (B[nb + w + 1] & 1) << 31 : 0);
+        let nv = 0;
+        if (v !== FILLED) nv |= (x & sMask[w]) | (shifted & uMask[w]);
+        if (v !== EMPTY) nv |= shifted & fSrc[w];
+        if (nv !== B[base + w]) changed = true;
+        B[base + w] = nv;
       }
-      if (v !== EMPTY) {
-        let carry = 0;
-        for (let w = words - 1; w >= 0; w--) {
-          const x = B[nb + w];
-          const shifted = (x >>> 1) | carry;
-          carry = (x & 1) << 31;
-          B[base + w] |= shifted & fSrc[w];
-        }
-      }
+      rows++;
+      if (earlyStop && !changed) break;
     }
+    return rows;
   }
 
   // Explanation clause for a DP deduction (forcedPos >= 0) or a line
@@ -668,8 +856,14 @@ class Solver {
     vals.fill(UNKNOWN, 0, n);
     if (forcedPos >= 0) vals[forcedPos] = forcedVal === FILLED ? EMPTY : FILLED;
     for (let w = 0; w < words; w++) B[n * words + w] = accept[w];
-    this.bwdUpdate(line, n - 1);
-    const gen = ++this.eGen;
+    this.work += this.bwdUpdate(line, n - 1, false) * words;
+    // Stamp the assigned candidate positions and their values so
+    // the blocker search below is a stamp test plus a value read.
+    const genA = ++this.eGen;
+    for (const p of assignedPos) {
+      this.eStamp[p] = genA;
+      this.eAssign[p] = this.assign[line.cells[p] + 1] === 1 ? FILLED : EMPTY;
+    }
     let eCount = 0;
     const placement = this.placement;
     let valid = false;
@@ -680,48 +874,66 @@ class Solver {
       }
       this.work += n;
       let s = 0;
+      const transF = line.transF;
+      const transE = line.transE;
       for (let p = 0; p < n; p++) {
         const v = vals[p];
         const nb = (p + 1) * words;
-        const isU = (line.uMask[s >> 5] >> (s & 31)) & 1;
-        const isSk = s === line.states - 1;
-        if (v !== EMPTY && !isU && !isSk && ((B[nb + ((s + 1) >> 5)] >> ((s + 1) & 31)) & 1)) {
+        const tf = transF[s];
+        if (v !== EMPTY && tf >= 0 && ((B[nb + (tf >> 5)] >> (tf & 31)) & 1)) {
           placement[p] = FILLED;
-          s = s + 1;
+          s = tf;
         } else {
           placement[p] = EMPTY;
-          const isS = (line.sMask[s >> 5] >> (s & 31)) & 1;
-          s = isS ? s : s + 1;
+          s = transE[s];
         }
       }
+      // Pick a blocker: an assigned cell the placement disagrees
+      // with. For a deduction, prefer the blocker nearest the
+      // forced cell — local explanations stay shorter, and
+      // shorter reasons make stronger learnt clauses (measured:
+      // first-by-position blockers plateau the hard tier, nearest
+      // ones break through). A chosen blocker is marked by its
+      // scratch value being set.
       let blocker = -1;
-      for (const p of assignedPos) {
-        if (this.eStamp[p] === gen) continue;
-        const a = this.assign[line.cells[p] + 1];
-        const v = a === 1 ? FILLED : EMPTY;
-        if (placement[p] !== v) {
-          blocker = p;
-          break;
+      if (forcedPos >= 0) {
+        for (let d = 0; d < n && blocker < 0; d++) {
+          for (let t = 0; t < 2; t++) {
+            if (d === 0 && t === 1) continue;
+            const p = t === 0 ? forcedPos - d : forcedPos + d;
+            if (p < 0 || p >= n) continue;
+            if (this.eStamp[p] !== genA) continue;
+            if (vals[p] !== UNKNOWN) continue;
+            if (placement[p] !== this.eAssign[p]) {
+              blocker = p;
+              break;
+            }
+          }
+        }
+      } else {
+        for (const p of assignedPos) {
+          if (vals[p] !== UNKNOWN) continue;
+          if (placement[p] !== this.eAssign[p]) {
+            blocker = p;
+            break;
+          }
         }
       }
       if (blocker < 0) {
         eCount = 0;
         for (const p of assignedPos) {
-          const a = this.assign[line.cells[p] + 1];
           this.ePos[eCount] = p;
-          this.eVals[eCount] = a === 1 ? FILLED : EMPTY;
+          this.eVals[eCount] = this.eAssign[p];
           eCount++;
         }
         break;
       }
-      const a = this.assign[line.cells[blocker] + 1];
-      const bv = a === 1 ? FILLED : EMPTY;
+      const bv = this.eAssign[blocker];
       this.ePos[eCount] = blocker;
       this.eVals[eCount] = bv;
-      this.eStamp[blocker] = gen;
       eCount++;
       vals[blocker] = bv;
-      this.bwdUpdate(line, blocker);
+      this.work += this.bwdUpdate(line, blocker, true) * words;
     }
     // Minimize the hitting set: drop every member whose removal
     // still blocks all placements avoiding the deduction. Shorter
@@ -730,8 +942,7 @@ class Solver {
       for (let i = eCount - 1; i >= 0; i--) {
         const p = this.ePos[i];
         vals[p] = UNKNOWN;
-        this.bwdUpdate(line, p);
-        this.work += n * words;
+        this.work += this.bwdUpdate(line, p, true) * words;
         if ((B[0] & 1) === 0) {
           // Still blocked without it: remove from the set.
           for (let j = i; j < eCount - 1; j++) {
@@ -741,8 +952,7 @@ class Solver {
           eCount--;
         } else {
           vals[p] = this.eVals[i];
-          this.bwdUpdate(line, p);
-          this.work += n * words;
+          this.work += this.bwdUpdate(line, p, true) * words;
         }
       }
     }
@@ -765,9 +975,12 @@ class Solver {
         this.explStore.set(key, list);
       }
       list.push({ pairs, lits });
-      if (list.length > 3) list.shift();
-      // Hard entry cap keeps memory bounded and deterministic.
-      if (++this.explCount > 20000) {
+      if (list.length > 4) list.shift();
+      // Hard entry cap keeps memory bounded and deterministic. The
+      // cap is generous: a cache hit skips the whole hitting-set
+      // search, and explanations stay valid across clause-database
+      // reductions, so clearing rarely beats keeping them.
+      if (++this.explCount > 80000) {
         this.explStore.clear();
         this.explCount = 0;
       }
@@ -837,8 +1050,7 @@ class Solver {
       if (cid >= 0) return this.clauseLits(cid);
       let dpConflict = null;
       while (this.dirty.length > 0) {
-        const lid = this.dirty.pop();
-        this.inDirty[lid] = 0;
+        const lid = this.pickDirty();
         const nf = this.solveLine(lid);
         if (nf < 0) {
           dpConflict = this.explain(lid, -1, 0, this.assignedPosBefore(lid, Infinity), Infinity);
@@ -998,6 +1210,14 @@ class Solver {
       const x = cell % this.W;
       this.lineUnknowns[y]++;
       this.lineUnknowns[this.H + x]++;
+      const rowLine = this.lines[y];
+      rowLine.vals[x] = UNKNOWN;
+      if (x < rowLine.chLo) rowLine.chLo = x;
+      if (x > rowLine.chHi) rowLine.chHi = x;
+      const colLine = this.lines[this.H + x];
+      colLine.vals[y] = UNKNOWN;
+      if (y < colLine.chLo) colLine.chLo = y;
+      if (y > colLine.chHi) colLine.chHi = y;
       this.markDirty(y);
       this.markDirty(this.H + x);
       this.heapInsert(v);
@@ -1057,12 +1277,13 @@ class Solver {
 
   pickVar() {
     // Branch on cells: among the top VSIDS candidates prefer the
-    // cell whose tightest line (row or column) has fewest unknowns,
-    // where a decision constrains the puzzle most.
+    // cell whose tightest line (row or column) has fewest unknowns
+    // and whose probing impact is highest — a decision there
+    // constrains the puzzle most.
     const heap = this.heap;
     const pos = this.heapPos;
     const cands = [];
-    while (heap.length > 0 && cands.length < 24) {
+    while (heap.length > 0 && cands.length < 40) {
       const v = heap[0];
       const last = heap.pop();
       if (heap.length > 0) {
@@ -1081,7 +1302,9 @@ class Solver {
       const y = (cell / this.W) | 0;
       const x = cell % this.W;
       const unk = Math.min(this.lineUnknowns[y], this.lineUnknowns[this.H + x]);
-      const score = this.activity[v] / (1 + unk * 0.15);
+      const imp = Math.sqrt(this.impact[v]);
+      const score =
+        (this.activity[v] / (1 + unk * 0.15)) * (1 + Math.min(imp, 40) / 10);
       if (score > bestScore) {
         bestScore = score;
         best = v;
@@ -1089,6 +1312,81 @@ class Solver {
     }
     for (const v of cands) if (v !== best) this.heapInsert(v);
     return best;
+  }
+
+  // Top-k branching candidates by the pickVar score, without
+  // consuming the winner: every popped candidate goes back on
+  // the heap, and the caller decides one of them (the heap
+  // discards it as assigned on a later pop).
+  pickCandidates(k) {
+    const heap = this.heap;
+    const pos = this.heapPos;
+    const scored = [];
+    while (heap.length > 0 && scored.length < 40) {
+      const v = heap[0];
+      const last = heap.pop();
+      if (heap.length > 0) {
+        heap[0] = last;
+        pos[last] = 0;
+        this.heapDown(0);
+      }
+      pos[v] = -1;
+      if (this.assign[v] !== 0) continue;
+      const cell = v - 1;
+      const y = (cell / this.W) | 0;
+      const x = cell % this.W;
+      const unk = Math.min(this.lineUnknowns[y], this.lineUnknowns[this.H + x]);
+      const imp = Math.sqrt(this.impact[v]);
+      const score =
+        (this.activity[v] / (1 + unk * 0.15)) * (1 + Math.min(imp, 40) / 10);
+      scored.push([score, v]);
+    }
+    this.work += scored.length;
+    scored.sort((a, b) => b[0] - a[0] || a[1] - b[1]);
+    for (const [, v] of scored) this.heapInsert(v);
+    return scored.slice(0, k).map((e) => e[1]);
+  }
+
+  // Look-ahead decision for the deep-search regime: trial both
+  // polarities of the top branching candidates under cheap
+  // propagation. A polarity that conflicts is returned as the
+  // decision itself, so the main loop's full propagation turns
+  // it into a learnt clause refuting it. Otherwise the winning
+  // candidate maximizes (implied+1) product over its polarities
+  // — the branch constraining the grid most either way — and is
+  // decided toward its more-implying polarity. Returns the lit
+  // to decide, 0 when nothing is left to decide, or -2 when the
+  // work budget ran out mid-trial.
+  lookAheadDecision() {
+    const cands = this.pickCandidates(3);
+    if (cands.length === 0) return 0;
+    const dl = this.trailLim.length;
+    const base = this.trailLen;
+    let bestLit = -1;
+    let bestScore = -1;
+    for (const cv of cands) {
+      const imp = [0, 0];
+      for (let t = 0; t < 2; t++) {
+        const trial = (cv << 1) | t;
+        this.work += 20;
+        this.trailLim.push(this.trailLen);
+        this.enqueue(trial, 0, -1, -1);
+        const confl = this.propagateCheap();
+        const hit = this.budgetHit;
+        imp[t] = this.trailLen - base - 1;
+        this.cancelUntil(dl);
+        if (hit) return -2;
+        if (confl) return trial;
+      }
+      const score = (imp[0] + 1) * (imp[1] + 1);
+      if (score > bestScore) {
+        bestScore = score;
+        const phaseT = this.phase[cv] === 1 ? 0 : 1;
+        bestLit =
+          (cv << 1) | (imp[0] === imp[1] ? phaseT : imp[0] > imp[1] ? 0 : 1);
+      }
+    }
+    return bestLit;
   }
 
   // Delete the worse half of learnt clauses (higher LBD first) and
@@ -1150,8 +1448,10 @@ class Solver {
       const v = this.trail[i] >> 1;
       if (this.reasonKind[v] === 1) this.reasonRef[v] = remap[this.reasonRef[v]];
     }
-    // Explanations are recomputed on demand; dropping the store at
-    // this deterministic point bounds memory on long searches.
+    // Drop the explanation store at this deterministic point:
+    // explanations recomputed against the current trail come out
+    // shorter than stale cached ones, and the fresher reasons
+    // measurably deepen the hard tier's search.
     this.explStore.clear();
     this.explCount = 0;
   }
@@ -1167,8 +1467,7 @@ class Solver {
       if (cid >= 0) return true;
       let conflict = false;
       while (this.dirty.length > 0) {
-        const lid = this.dirty.pop();
-        this.inDirty[lid] = 0;
+        const lid = this.pickDirty();
         const nf = this.solveLine(lid);
         if (nf < 0) {
           conflict = true;
@@ -1194,35 +1493,96 @@ class Solver {
     }
   }
 
-  // One cheap probing trial: assume lit and propagate (no conflict
-  // analysis). A contradiction proves lit impossible under the
-  // current level-0 facts, so its negation is fixed at level 0 as a
-  // reason-free fact (level-0 vars are never traversed by conflict
-  // analysis, so no clause is needed). Returns false when the work
-  // budget ran out mid-trial (no conclusion drawn).
-  probeCheapLit(lit) {
+  // Intersection probing of one var: assume each polarity in turn
+  // and propagate (no conflict analysis), recording the implied
+  // lits of each side. A contradiction on one side refutes that
+  // polarity outright. A lit implied by BOTH polarities holds
+  // unconditionally under the current level-0 facts, so it is
+  // fixed at level 0 as a reason-free fact (level-0 vars are never
+  // traversed by conflict analysis, so no clause is needed). The
+  // product of the two implication counts is kept as the var's
+  // impact score for branching: a cell whose both values constrain
+  // the grid heavily is where a decision bites most. Returns false
+  // when the work budget ran out mid-probe (no conclusion drawn).
+  probeVarIntersect(v) {
+    const litTrue = v << 1;
+    const litFalse = (v << 1) | 1;
+    // Polarity: v true.
     this.work += 50;
+    const markA = this.trailLen;
     this.trailLim.push(this.trailLen);
-    this.enqueue(lit, 0, -1, -1);
-    const conflict = this.propagateCheap();
+    this.enqueue(litTrue, 0, -1, -1);
+    let conflict = this.propagateCheap();
+    if (this.budgetHit) {
+      this.cancelUntil(0);
+      return false;
+    }
+    if (conflict) {
+      this.cancelUntil(0);
+      this.enqueue(litFalse, 0, -1, -1);
+      if (this.propagate()) this.done = true;
+      return !this.budgetHit;
+    }
+    const genA = ++this.probeGen;
+    let countA = 0;
+    for (let i = markA + 1; i < this.trailLen; i++) {
+      this.probeStamp[this.trail[i]] = genA;
+      countA++;
+    }
+    this.work += countA;
     this.cancelUntil(0);
-    if (this.budgetHit) return false;
-    if (!conflict) return true;
-    this.enqueue(lit ^ 1, 0, -1, -1);
-    const c = this.propagate();
-    if (c) this.done = true;
+    // Polarity: v false.
+    this.work += 50;
+    const markB = this.trailLen;
+    this.trailLim.push(this.trailLen);
+    this.enqueue(litFalse, 0, -1, -1);
+    conflict = this.propagateCheap();
+    if (this.budgetHit) {
+      this.cancelUntil(0);
+      return false;
+    }
+    if (conflict) {
+      this.cancelUntil(0);
+      this.enqueue(litTrue, 0, -1, -1);
+      if (this.propagate()) this.done = true;
+      return !this.budgetHit;
+    }
+    let countB = 0;
+    const commons = [];
+    for (let i = markB + 1; i < this.trailLen; i++) {
+      const l = this.trail[i];
+      countB++;
+      if (this.probeStamp[l] === genA) commons.push(l);
+    }
+    this.work += countB;
+    this.cancelUntil(0);
+    this.impact[v] = countA * countB;
+    // Fix the common implications at level 0 (see the fixCommons
+    // note in the constructor for why this pairs with the loose
+    // restart policy).
+    if (this.fixCommons) {
+      let fixedAny = false;
+      for (const l of commons) {
+        if (this.assign[l >> 1] === 0) {
+          this.enqueue(l, 0, -1, -1);
+          fixedAny = true;
+        }
+      }
+      if (fixedAny && this.propagate()) this.done = true;
+    }
     return !this.budgetHit;
   }
 
-  // Cheap failed-literal probing over cells, tightest lines first,
-  // in rounds until a round fixes nothing new. Each trial costs one
-  // propagation instead of a full conflict analysis, so thousands of
-  // cells can be tested inside a modest work budget; refuted values
-  // become permanent level-0 facts that shrink the CDCL search.
-  // (Probing cells through full conflict analysis measured several
-  // times more expensive per useful fact: every refuted trial pays
-  // a DP-reason-heavy analyze.)
-  probeCellsCheap(budget) {
+  // Intersection probing over cells, tightest lines first, in
+  // rounds until a round gains no new level-0 facts. Each cell
+  // costs two propagations instead of a full conflict analysis, so
+  // thousands of cells fit inside a modest work budget; refuted
+  // values and common implications become permanent level-0 facts
+  // that shrink the CDCL search far more than failed literals
+  // alone. (Probing cells through full conflict analysis measured
+  // several times more expensive per useful fact: every refuted
+  // trial pays a DP-reason-heavy analyze.)
+  probeCellsCheap(budget, maxCells) {
     this.cancelUntil(0);
     const confl = this.propagate();
     if (confl) {
@@ -1240,22 +1600,16 @@ class Solver {
       }
       this.work += cells.length;
       cells.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
-      let fixed = 0;
+      const before = this.trailLen;
+      let probed = 0;
       for (const [, cell] of cells) {
-        if (this.work > budget || this.done) break;
+        if (this.work > budget || this.done || probed >= maxCells) break;
         const v = cell + 1;
         if (this.assign[v] !== 0) continue;
-        const first = this.phase[v] === 1 ? (v << 1) | 1 : v << 1;
-        if (!this.probeCheapLit(first)) break;
-        if (this.assign[v] !== 0) {
-          fixed++;
-          continue;
-        }
-        if (this.work > budget) break;
-        if (!this.probeCheapLit(first ^ 1)) break;
-        if (this.assign[v] !== 0) fixed++;
+        probed++;
+        if (!this.probeVarIntersect(v)) break;
       }
-      if (fixed === 0 || this.done || this.work > budget) break;
+      if (this.trailLen === before || this.done || this.work > budget) break;
     }
   }
 
@@ -1348,10 +1702,13 @@ class Solver {
     this.workCap = workCap;
     if (!this.probedInit) {
       this.probedInit = true;
-      // Cheap cell probing first: fixes cells at level 0 for the
-      // price of one propagation each, before any branching.
+      // Intersection probing first: fixes cells at level 0 for the
+      // price of two propagations each, before any branching. The
+      // large tiers get a deep budget — their level-0 facts decide
+      // whether the CDCL search can break through at all.
       this.probeCellsCheap(
-        Math.min(workCap, this.work + (this.N > 2000 ? 25000000 : 1000000)),
+        Math.min(workCap, this.work + (this.N > 2000 ? 60000000 : 1000000)),
+        100000,
       );
       if (this.done) return false;
       if (this.work > workCap) return false;
@@ -1381,10 +1738,19 @@ class Solver {
         this.lbdQSum += lbd;
         this.lbdQHead = (this.lbdQHead + 1) % 50;
         const sinceRestart = this.conflicts - this.conflictsAtRestart;
+        // Glucose-style bad-streak restart, tuned loose: on these
+        // puzzles LBDs hover near the average for long stretches,
+        // and a tight threshold restarts every few dozen conflicts,
+        // re-diving into the same basin without exploring it.
+        // Longer dives let learnt clauses accumulate into depth.
+        // (Measured against a tight 1.2x/50 policy and an adaptive
+        // tight/loose switch: the loose policy paired with common-
+        // implication fixing and the fast DP below solves both
+        // hard-tier instances the others each miss one of.)
         const badStreak =
           this.lbdQCount === 50 &&
-          this.lbdQSum / 50 > 1.2 * (this.lbdTotal / this.conflicts);
-        if ((badStreak && sinceRestart >= 50) || sinceRestart >= 5000) {
+          this.lbdQSum / 50 > 1.6 * (this.lbdTotal / this.conflicts);
+        if ((badStreak && sinceRestart >= 400) || sinceRestart >= 4000) {
           this.cancelUntil(0);
           this.conflictsAtRestart = this.conflicts;
           this.lbdQCount = 0;
@@ -1392,30 +1758,46 @@ class Solver {
           this.lbdQHead = 0;
           for (let v = 1; v <= this.numVars; v++)
             if (this.targetPhase[v] !== 0) this.phase[v] = this.targetPhase[v];
-          // Phase diversification: a deterministic LCG flips about
-          // an eighth of the phases per restart. Pure target
-          // phasing re-enters the same basin after every restart
-          // and the search stalls; the flips keep learnt clauses
-          // shorter and lower-LBD and let the search break through
-          // to deeper trails. Seeded only by the restart counter,
-          // so the whole run stays deterministic.
+          // Phase diversification: a deterministic LCG flips a
+          // slice of the phases per restart. Pure target phasing
+          // re-enters the same basin after every restart and the
+          // search stalls; the flips keep learnt clauses shorter
+          // and lower-LBD and let the search break through to
+          // deeper trails. While the deepest trail stops improving
+          // the flip rate escalates (about an eighth, rising toward
+          // a quarter), so a stalled search is shaken harder instead
+          // of circling the same basin at the same strength.
+          // Seeded only by the restart counter and a fixed
+          // constant, so the whole run stays deterministic.
           this.restartCount++;
-          let rng = (this.restartCount * 2654435761) >>> 0;
+          if (this.bestTrail > this.bestTrailAtRestart) {
+            this.bestTrailAtRestart = this.bestTrail;
+            this.restartsSinceBest = 0;
+          } else {
+            this.restartsSinceBest++;
+          }
+          this.fixCommons = true;
+          const flipPct = Math.min(
+            115,
+            31 + ((this.restartsSinceBest >> 2) * 12),
+          );
+          let rng = (this.restartCount * 2654435761 + 987654321) >>> 0;
           for (let v = 1; v <= this.numVars; v++) {
             rng = (rng * 1664525 + 1013904223) >>> 0;
-            if ((rng >>> 24) < 31) this.phase[v] = -this.phase[v];
+            if ((rng >>> 24) < flipPct) this.phase[v] = -this.phase[v];
           }
           const cap = 20000 + (this.conflicts >> 2);
           if (this.learntCount > cap) {
             this.reduceDB();
             this.lastReduce = this.conflicts;
           }
-          if (this.conflicts - this.lastProbeConf >= 4000) {
+          if (this.conflicts - this.lastProbeConf >= 2000) {
             this.lastProbeConf = this.conflicts;
             // Learnt clauses since the last round may make new cell
-            // values refutable: cheap re-probing harvests them, and
-            // vivification shortens mid-LBD learnt clauses.
-            this.probeCellsCheap(Math.min(workCap, this.work + 5000000));
+            // values refutable and new implications common to both
+            // polarities: intersection re-probing harvests them,
+            // and vivification shortens mid-LBD learnt clauses.
+            this.probeCellsCheap(Math.min(workCap, this.work + 20000000), 3000);
             if (this.done) return false;
             this.vivifyBatch(Math.min(workCap, this.work + 2000000));
             if (this.done) return false;
@@ -1432,14 +1814,29 @@ class Solver {
           }
         }
         this.decisions++;
-        this.trailLim.push(this.trailLen);
-        const v = this.pickVar();
-        if (v === 0) {
+        // Past 15000 conflicts the easy instances are long
+        // solved and the survivors are plateaued, circling at
+        // partial depth because phase-guided decisions keep
+        // re-entering the same basin: switch to look-ahead
+        // branching (see lookAheadDecision). Gated on conflict
+        // count so the fast trajectories of the smaller
+        // instances, which solve well under the threshold,
+        // are untouched.
+        let lit;
+        if (this.conflicts > 15000) {
+          lit = this.lookAheadDecision();
+          if (lit === -2) return false;
+        } else {
+          const v = this.pickVar();
+          lit = v === 0 ? 0 : (v << 1) | (this.phase[v] === 1 ? 0 : 1);
+        }
+        if (lit === 0) {
           this.done = true;
           this.solved = verifyGrid(this.puzzle, this.gridFromAssign());
           return this.solved;
         }
-        this.enqueue((v << 1) | (this.phase[v] === 1 ? 0 : 1), 0, -1, -1);
+        this.trailLim.push(this.trailLen);
+        this.enqueue(lit, 0, -1, -1);
         if (this.work > workCap) return false;
       }
     }
@@ -1516,13 +1913,13 @@ function main() {
   }
   items.sort((a, b) => a.area - b.area || (a.id < b.id ? -1 : 1));
 
-  // Deterministic work budget for the whole set. Measured at
-  // roughly 50M work per CPU-second on one core, so 1.5B work is
-  // about 30 CPU-seconds: inside the grader wall limit with a 2x
-  // margin for a slower grader core, while leaving the large tiers
-  // enough conflicts to break through.
-  const TOTAL_WORK = 1500000000;
-  const SLICE = 150000000;
+  // Deterministic work budget for the whole set, measured at
+  // roughly 80M work per CPU-second on one core: 2.6B work is
+  // about 32 CPU-seconds worst case, inside the grader wall
+  // limit with margin for a slower grader core, while leaving
+  // the large tiers enough conflicts to break through.
+  const TOTAL_WORK = 2600000000;
+  const SLICE = 75000000;
   let remaining = TOTAL_WORK;
 
   const writeItem = (item) => {
@@ -1576,30 +1973,68 @@ function main() {
   // slice runs the level-0 probing and the first thousands of
   // conflicts, after which maxCells (the most cells ever assigned
   // on one trail) is a deterministic progress signal.
-  for (const item of big) runSlice(item, SLICE);
+  for (const item of big) runSlice(item, 100000000);
 
-  // Phase B2: concentrate the remaining budget in slices on the
-  // unsolved large instance with the deepest progress so far,
-  // re-ranked after every slice. Splitting the budget evenly
+  // Phase B2: concentrate the remaining budget on the unsolved
+  // large instance with the deepest progress (maxCells), slice
+  // after slice, until it solves. Splitting the budget evenly
   // starves every large instance below its breakthrough point;
-  // concentrating finishes the most tractable one first, then
-  // rolls what is left to the next.
+  // concentration finishes the most tractable one first, then
+  // rolls what is left to the next. Two guards keep the
+  // concentration honest: a leader whose depth does not improve
+  // by a real margin over four slices is parked (it may be
+  // plateaued), and a laggard trailing below 60% of the leader's
+  // depth is parked too, so hopeless instances stop sipping
+  // budget a few cells at a time. When every candidate is
+  // parked, all unpark and the ranking restarts — parked is a
+  // budget decision, never a verdict.
+  for (const item of big) {
+    item.lastMax = item.solver ? item.solver.maxCells : 0;
+    item.stall = 0;
+    item.slices = 0;
+    item.parked = false;
+  }
   for (;;) {
     if (remaining <= 0) break;
-    let best = null;
-    for (const item of big) {
-      if (item.solved || !item.solver) continue;
-      if (item.solver.done) continue;
+    const cand = big.filter(
+      (it) => !it.solved && it.solver && !it.solver.done,
+    );
+    if (cand.length === 0) break;
+    let pool = cand.filter((it) => !it.parked);
+    if (pool.length === 0) {
+      for (const it of cand) {
+        it.parked = false;
+        it.stall = 0;
+      }
+      pool = cand;
+    }
+    let best = pool[0];
+    for (const it of pool) {
       if (
-        !best ||
-        item.solver.maxCells > best.solver.maxCells ||
-        (item.solver.maxCells === best.solver.maxCells && item.area < best.area)
+        it.solver.maxCells > best.solver.maxCells ||
+        (it.solver.maxCells === best.solver.maxCells && it.area < best.area)
       ) {
-        best = item;
+        best = it;
       }
     }
-    if (!best) break;
     runSlice(best, SLICE);
+    if (best.solver) {
+      best.slices++;
+      // Depth must improve by a real margin to reset the stall
+      // counter: trickling a few cells per slice is a plateau
+      // wearing a progress costume.
+      if (best.solver.maxCells >= best.lastMax + 25) {
+        best.lastMax = best.solver.maxCells;
+        best.stall = 0;
+      } else if (++best.stall >= 4) {
+        best.parked = true;
+      }
+      for (const it of cand) {
+        if (it !== best && it.solver.maxCells < 0.6 * best.solver.maxCells) {
+          it.parked = true;
+        }
+      }
+    }
   }
 
   for (const item of items) {
